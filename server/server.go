@@ -2,6 +2,7 @@ package server
 
 import (
 	"bufio"
+	"context"
 	"fmt"
 	"log"
 	"net"
@@ -19,18 +20,29 @@ func New(addr string, st *store.Store) *Server {
 	return &Server{addr: addr, store: st}
 }
 
-// ListenAndServe accepts connections forever.
-func (s *Server) ListenAndServe() error {
+// ListenAndServe accepts connections until ctx is cancelled, then returns
+// nil. It returns an error only if it cannot start listening.
+func (s *Server) ListenAndServe(ctx context.Context) error {
 	ln, err := net.Listen("tcp", s.addr)
 	if err != nil {
 		return err
 	}
-	defer ln.Close()
 	log.Printf("listening on %s", s.addr)
+
+	// Accept blocks until a client connects, so it can't watch ctx itself.
+	// This goroutine closes the listener when ctx is cancelled, which makes
+	// the blocked Accept return with an error and ends the loop below.
+	go func() {
+		<-ctx.Done()
+		ln.Close()
+	}()
 
 	for {
 		conn, err := ln.Accept()
 		if err != nil {
+			if ctx.Err() != nil {
+				return nil // we closed the listener on purpose: shutting down
+			}
 			log.Printf("accept error: %v", err)
 			continue
 		}
@@ -69,7 +81,9 @@ func (s *Server) execute(line string) string {
 		}
 
 		key, value := parts[1], parts[2]
-		s.store.Set(key, value)
+		if err := s.store.Set(key, value); err != nil {
+			return writeFailed("SET", err)
+		}
 		return "OK"
 	case "GET":
 		if len(parts) != 2 {
@@ -89,9 +103,18 @@ func (s *Server) execute(line string) string {
 		}
 
 		key := parts[1]
-		s.store.Delete(key)
+		if err := s.store.Delete(key); err != nil {
+			return writeFailed("DEL", err)
+		}
 		return "OK"
 	default:
 		return "ERR unknown command"
 	}
+}
+
+// writeFailed logs the full error for the operator and gives the client a
+// short reply. OK must only ever mean "this write is in the log".
+func writeFailed(cmd string, err error) string {
+	log.Printf("%s failed: %v", cmd, err)
+	return "ERR write failed"
 }
