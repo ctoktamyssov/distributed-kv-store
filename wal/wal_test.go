@@ -6,7 +6,9 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"sync"
 	"testing"
+	"time"
 )
 
 // makeRecord builds a predictable record for test i: key3 → val3, etc.
@@ -125,6 +127,119 @@ func TestAppendAfterCloseFails(t *testing.T) {
 	}
 	if !errors.Is(err, os.ErrClosed) {
 		t.Errorf("err = %v, want one wrapping os.ErrClosed", err)
+	}
+}
+
+// --- batch mode -------------------------------------------------------------
+
+// openBatch opens an empty WAL in batch mode, with syncLoop running.
+func openBatch(t *testing.T) (*WAL, string) {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), "test.wal")
+	w, err := Open(path, SyncBatch, func(Record) error { return nil })
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	return w, path
+}
+
+func (w *WAL) isDirty() bool {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.dirty
+}
+
+func TestBatchReplaysEverything(t *testing.T) {
+	w, path := openBatch(t)
+	for i := 0; i < 100; i++ {
+		if err := w.Append(makeRecord(i)); err != nil {
+			t.Fatalf("Append %d: %v", i, err)
+		}
+	}
+	if err := w.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+
+	w, got := reopen(t, path)
+	defer w.Close()
+	if len(got) != 100 {
+		t.Fatalf("replayed %d records, want 100", len(got))
+	}
+}
+
+// TestBatchSyncsInBackground checks that syncLoop notices an Append and
+// syncs it without anyone calling Sync.
+func TestBatchSyncsInBackground(t *testing.T) {
+	w, _ := openBatch(t)
+	defer w.Close()
+
+	if err := w.Append(makeRecord(0)); err != nil {
+		t.Fatalf("Append: %v", err)
+	}
+	if !w.isDirty() {
+		t.Fatal("dirty = false right after Append, want true")
+	}
+
+	// Poll instead of sleeping a fixed time, so a slow machine doesn't make
+	// the test flaky. syncLoop should clear dirty within one batchInterval.
+	deadline := time.Now().Add(2 * time.Second)
+	for w.isDirty() {
+		if time.Now().After(deadline) {
+			t.Fatal("dirty still true after 2s: syncLoop never synced")
+		}
+		time.Sleep(time.Millisecond)
+	}
+}
+
+// TestBatchCloseDoesNotHang checks that Close stops syncLoop and returns.
+// If close(done) or wg.Wait were wrong, Close would block forever.
+func TestBatchCloseDoesNotHang(t *testing.T) {
+	w, _ := openBatch(t)
+	if err := w.Append(makeRecord(0)); err != nil {
+		t.Fatalf("Append: %v", err)
+	}
+
+	closed := make(chan error, 1)
+	go func() { closed <- w.Close() }()
+
+	select {
+	case err := <-closed:
+		if err != nil {
+			t.Fatalf("Close: %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("Close did not return within 2s")
+	}
+}
+
+// TestBatchConcurrentAppends has many goroutines appending while syncLoop
+// runs in the background. Run with -race to check the locking.
+func TestBatchConcurrentAppends(t *testing.T) {
+	w, path := openBatch(t)
+
+	const goroutines, each = 10, 100
+	var wg sync.WaitGroup
+	for g := 0; g < goroutines; g++ {
+		wg.Add(1)
+		go func(g int) {
+			defer wg.Done()
+			for i := 0; i < each; i++ {
+				if err := w.Append(makeRecord(g*each + i)); err != nil {
+					t.Error(err)
+					return
+				}
+			}
+		}(g)
+	}
+	wg.Wait()
+	if err := w.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+
+	w, got := reopen(t, path)
+	defer w.Close()
+	if len(got) != goroutines*each {
+		t.Fatalf("replayed %d records, want %d", len(got), goroutines*each)
 	}
 }
 
